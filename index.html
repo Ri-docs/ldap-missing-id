@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RapidIdentity LDAP Bind Drift Troubleshooting (Step by Step)</title>
+  <style>
+    body { font-family: Arial, Helvetica, sans-serif; margin: 24px; line-height: 1.45; color: #111; }
+    h1, h2, h3 { margin: 0.8em 0 0.35em; }
+    p { margin: 0.4em 0; }
+    .box { border: 1px solid #ccc; padding: 12px 14px; border-radius: 6px; margin: 12px 0; background: #fafafa; }
+    .warn { border-color: #d9a400; background: #fff8e1; }
+    .good { border-color: #2e7d32; background: #e8f5e9; }
+    .bad { border-color: #c62828; background: #ffebee; }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    pre { background: #0b1020; color: #e6edf3; padding: 12px; border-radius: 6px; overflow: auto; }
+    .muted { color: #555; }
+    table { border-collapse: collapse; width: 100%; margin: 10px 0; }
+    th, td { border: 1px solid #ddd; padding: 8px; text-align: left; vertical-align: top; }
+    th { background: #f4f4f4; }
+    .small { font-size: 0.95em; }
+  </style>
+</head>
+<body>
+  <h1>How to Spot LDAP Bind Password Drift (and Verify in psql)</h1>
+
+  <div class="box warn">
+    <p><strong>Problem pattern:</strong> LDAP auth works right after you change the bind password, then it breaks later because something "rolls back" either the LDAP password or the RapidIdentity-configured bind password (or the active LDAP server record changes).</p>
+    <p class="muted small">Goal: prove what changed, when it changed, and which component changed it.</p>
+  </div>
+
+  <h2>What you need</h2>
+  <p>These steps assume you can SSH to the RapidIdentity server and you have:</p>
+  <ul>
+    <li>LDAP bind DN and password</li>
+    <li>LDAP host and port (LDAPS 636 in your case)</li>
+    <li>Database login for Postgres (example: db name <code>idautodb</code>, user <code>idautoAdmin</code>)</li>
+  </ul>
+
+  <h2>Section 1: Prove LDAP bind is working right now</h2>
+  <p>Run this on the RapidIdentity server. It should return the DN if bind is good.</p>
+
+  <pre><code>LDAPTLS_REQCERT=never ldapwhoami -x -H ldaps://alb-idmapp-01.esc.edu:636 -D "cn=Admin,ou=Service,ou=Accounts,dc=meta" -W -o nettimeout=5</code></pre>
+
+  <div class="box good">
+    <p><strong>Good result looks like:</strong> <code>dn:cn=Admin,ou=Service,ou=Accounts,dc=meta</code></p>
+  </div>
+
+  <div class="box bad">
+    <p><strong>If you see:</strong> <code>Invalid credentials (49)</code></p>
+    <p>That is not permissions. That means the password does not match what LDAP expects (or the account is locked/expired and the server reports it as 49).</p>
+  </div>
+
+  <h2>Section 2: Prove the bind can search users (not empty search)</h2>
+  <p>Use an exact filter first (no wildcard). Ask only for <code>dn</code> to keep it fast.</p>
+
+  <pre><code>LDAPTLS_REQCERT=never ldapsearch -x -H ldaps://alb-idmapp-01.esc.edu:636 -D "cn=Admin,ou=Service,ou=Accounts,dc=meta" -W -b "dc=meta" "(cn=E0931449)" dn -l 5 -o nettimeout=5</code></pre>
+
+  <p>If you need wildcard, limit results so it does not look like it "hangs":</p>
+
+  <pre><code>LDAPTLS_REQCERT=never ldapsearch -x -H ldaps://alb-idmapp-01.esc.edu:636 -D "cn=Admin,ou=Service,ou=Accounts,dc=meta" -W -b "dc=meta" "(cn=E0931449*)" dn -z 1 -l 5 -o nettimeout=5</code></pre>
+
+  <div class="box warn">
+    <p><strong>If you see:</strong> <code>result: 50 Insufficient access</code></p>
+    <p>That is an ACL issue (bind succeeds but cannot read that branch or attribute).</p>
+  </div>
+
+  <h2>Section 3: Prove whether the group error is a DN or objectClass mismatch</h2>
+  <p>RapidIdentity is complaining it cannot find <code>cn=Admins,ou=Groups,dc=meta</code> with filter <code>(objectClass=groupOfNames)</code>.</p>
+
+  <p>Check the exact DN and objectClass:</p>
+
+  <pre><code>LDAPTLS_REQCERT=never ldapsearch -x -H ldaps://alb-idmapp-01.esc.edu:636 -D "cn=Admin,ou=Service,ou=Accounts,dc=meta" -W -b "cn=Admins,ou=Groups,dc=meta" "(objectClass=*)" dn cn objectClass</code></pre>
+
+  <p>If it returns <code>No such object (32)</code>, the DN is wrong. Find the real DN:</p>
+
+  <pre><code>LDAPTLS_REQCERT=never ldapsearch -x -H ldaps://alb-idmapp-01.esc.edu:636 -D "cn=Admin,ou=Service,ou=Accounts,dc=meta" -W -b "dc=meta" "(cn=Admins)" dn objectClass</code></pre>
+
+  <p>If the DN exists but objectClass is not <code>groupOfNames</code>, then RapidIdentity group filter needs to match your directory (examples: <code>groupOfUniqueNames</code>, <code>posixGroup</code>, etc).</p>
+
+  <h2>Section 4: Check RapidIdentity logs for the real LDAP failure</h2>
+  <p>Look for messages like:</p>
+  <ul>
+    <li>LDAP is currently disconnected</li>
+    <li>Invalid credentials (49)</li>
+    <li>Failed to read LDAP schema</li>
+  </ul>
+
+  <p>Example commands (adjust paths as needed):</p>
+
+  <pre><code>cd /opt/rapididentity/logs 2&gt;/dev/null || cd /var/log 2&gt;/dev/null || pwd
+ls -lah
+grep -iE "ldap|schema|invalid credentials|disconnected|bind" rapidIdentity.log 2&gt;/dev/null | tail -n 200</code></pre>
+
+  <div class="box warn">
+    <p>If the logs show disconnects right after a scheduled job runs, that supports the "credential drift" theory.</p>
+  </div>
+
+  <h2>Section 5: Login to Postgres with psql</h2>
+  <p>From the RapidIdentity server:</p>
+
+  <pre><code>psql idautodb idautoAdmin</code></pre>
+
+  <p>If it prompts for a password, enter the Postgres password for <code>idautoAdmin</code>.</p>
+
+  <h3>Fix psql formatting (recommended settings)</h3>
+  <p>Inside psql, run these:</p>
+
+  <pre><code>\x on
+\pset pager off</code></pre>
+
+  <p>Optional helpers:</p>
+
+  <pre><code>\timing on</code></pre>
+
+  <h2>Section 6: Identify which LDAP server is active (server set selection)</h2>
+  <p>The table <code>ldap_server_sets</code> typically holds the active LDAP server pointer in <code>current_server_id</code>.</p>
+
+  <p>Show the server set:</p>
+
+  <pre><code>select ldap_server_set_id, name, app_name, current_server_id
+from ldap_server_sets;</code></pre>
+
+  <p>Show details for the current server id (table name varies, your screenshot suggests <code>ldap_server</code>):</p>
+
+  <pre><code>select ldap_server_id, name, server_address, port, encryption_method, base_dn, bind_dn
+from ldap_server
+where ldap_server_id = (select current_server_id from ldap_server_sets where name = 'Production LDAP Server Set');</code></pre>
+
+  <div class="box warn">
+    <p><strong>Key drift check:</strong> if <code>current_server_id</code> changes back after you update it, something is rewriting the database value or re-applying config.</p>
+  </div>
+
+  <h2>Section 7: Watch for server id "rolling back"</h2>
+  <p>If you suspect a job is switching <code>current_server_id</code>, sample it repeatedly.</p>
+
+  <p>Option A: run this in psql multiple times:</p>
+  <pre><code>select now(), ldap_server_set_id, name, current_server_id
+from ldap_server_sets
+where name = 'Production LDAP Server Set';</code></pre>
+
+  <p>Option B: from the shell, poll every 10 seconds (edit the set id):</p>
+  <pre><code>while true; do date; psql -d idautodb -U idautoAdmin -c "select ldap_server_set_id, name, current_server_id from ldap_server_sets where ldap_server_set_id = '6c04685-a1d1-418c-8359-5e646e533b3d';"; sleep 10; done</code></pre>
+
+  <h2>Section 8: Safely update current_server_id in Postgres</h2>
+  <div class="box warn">
+    <p><strong>Warning:</strong> changing DB values directly can be overwritten by the application, a sync job, or another node. Record the old value first.</p>
+  </div>
+
+  <h3>1) Record existing value</h3>
+  <pre><code>select ldap_server_set_id, name, current_server_id
+from ldap_server_sets
+where ldap_server_set_id = '6c04685-a1d1-418c-8359-5e646e533b3d';</code></pre>
+
+  <h3>2) Update</h3>
+  <pre><code>update ldap_server_sets
+set current_server_id = '90e6b218-9f93-4c4a-a2bd-30c82eb28ae6'
+where ldap_server_set_id = '6c04685-a1d1-418c-8359-5e646e533b3d';</code></pre>
+
+  <h3>3) Verify</h3>
+  <pre><code>select ldap_server_set_id, name, current_server_id
+from ldap_server_sets
+where ldap_server_set_id = '6c04685-a1d1-418c-8359-5e646e533b3d';</code></pre>
+
+  <h3>If you see "current transaction is aborted"</h3>
+  <p>You need to rollback the failed transaction before anything will run.</p>
+  <pre><code>rollback;</code></pre>
+
+  <h2>Section 9: What is the most likely root cause in your case?</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Symptom</th>
+        <th>What it usually means</th>
+        <th>How to prove it fast</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Bind works, then later bind fails with 49</td>
+        <td>LDAP password for the bind DN is being reset back or account state changed (locked/expired)</td>
+        <td>After "rollback", run <code>ldapwhoami</code> with new password and then old password. If old works again, LDAP password was reverted.</td>
+      </tr>
+      <tr>
+        <td>CLI bind works with new password, but portal fails</td>
+        <td>Portal is using different config than you think, or config is being overwritten, or you are hitting another node</td>
+        <td>Compare portal logs timestamp to config saves. Check if there are multiple nodes. Poll <code>current_server_id</code> in DB.</td>
+      </tr>
+      <tr>
+        <td>Group not found with (objectClass=groupOfNames)</td>
+        <td>Wrong group DN or wrong group objectClass filter</td>
+        <td>ldapsearch the group DN and print objectClass.</td>
+      </tr>
+      <tr>
+        <td>current_server_id flips back</td>
+        <td>An app job or sync process is re-applying old server selection</td>
+        <td>Poll DB field and correlate to job schedule and logs.</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2>Section 10: Find the job that is doing the rollback</h2>
+  <p>Check OS schedulers and timers on the RapidIdentity server:</p>
+
+  <pre><code>crontab -l
+ls -lah /etc/cron.* 2&gt;/dev/null
+systemctl list-timers --all | head -n 200</code></pre>
+
+  <p>If you can correlate the exact time the password flips or <code>current_server_id</code> flips, search logs around that timestamp:</p>
+
+  <pre><code>grep -iE "ldap_server_sets|current_server_id|ldap server set|bind|password|sync|job" /opt/rapididentity/logs/rapidIdentity.log 2&gt;/dev/null | tail -n 300</code></pre>
+
+  <div class="box good">
+    <p><strong>Best evidence for RCA:</strong> a timestamped event showing either:</p>
+    <ul>
+      <li>LDAP bind password changed (LDAP side) or account locked</li>
+      <li>RapidIdentity switched LDAP server selection (DB or config side)</li>
+      <li>A scheduled job applying configuration</li>
+    </ul>
+  </div>
+
+  <h2>Appendix: Commands used most often</h2>
+
+  <h3>LDAP bind test</h3>
+  <pre><code>LDAPTLS_REQCERT=never ldapwhoami -x -H ldaps://alb-idmapp-01.esc.edu:636 -D "cn=Admin,ou=Service,ou=Accounts,dc=meta" -W -o nettimeout=5</code></pre>
+
+  <h3>LDAP user lookup</h3>
+  <pre><code>LDAPTLS_REQCERT=never ldapsearch -x -H ldaps://alb-idmapp-01.esc.edu:636 -D "cn=Admin,ou=Service,ou=Accounts,dc=meta" -W -b "dc=meta" "(cn=E0931449)" dn -l 5 -o nettimeout=5</code></pre>
+
+  <h3>LDAP group DN and objectClass</h3>
+  <pre><code>LDAPTLS_REQCERT=never ldapsearch -x -H ldaps://alb-idmapp-01.esc.edu:636 -D "cn=Admin,ou=Service,ou=Accounts,dc=meta" -W -b "cn=Admins,ou=Groups,dc=meta" "(objectClass=*)" dn cn objectClass</code></pre>
+
+  <h3>psql login</h3>
+  <pre><code>psql idautodb idautoAdmin</code></pre>
+
+  <h3>psql formatting</h3>
+  <pre><code>\x on
+\pset pager off</code></pre>
+
+  <h3>Check current_server_id</h3>
+  <pre><code>select ldap_server_set_id, name, current_server_id from ldap_server_sets;</code></pre>
+
+</body>
+</html>
